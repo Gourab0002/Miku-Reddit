@@ -32,7 +32,7 @@ copy .env.example .env
 copy config.example.yaml config.yaml
 ```
 
-Edit `.env` with the script app's id, secret, username, and password. If the account has two-factor authentication, set the password to `your-password:123456` using the current authenticator code. An account without two-factor authentication is easier to keep running on a VM.
+Edit `.env` with the script app's id, secret, username, and password. Use an account without two-factor authentication. PRAW logs in again with the password about every hour, and a one-time code is only valid once, so `your-password:123456` keeps a 2FA account running for roughly an hour at most. It is only useful for a short test.
 
 Edit `config.yaml`:
 
@@ -80,17 +80,19 @@ Every key under `when` must match. Put `(?i)` at the start of a regex when the m
 | `author_is` | The author is one of the usernames |
 | `author_deleted` | The author is missing |
 | `account_age_less_than_days`, `account_age_greater_than_days` | Account age |
-| `combined_karma_less_than`, `comment_karma_less_than`, `link_karma_less_than` | Karma |
+| `combined_karma_less_than`, `combined_karma_greater_than`, `comment_karma_less_than`, `link_karma_less_than` | Karma |
 | `report_count_at_least` | Report count |
-| `is_self`, `over_18`, `removed`, `approved`, `locked` | That flag equals the value |
+| `is_self`, `over_18`, `removed`, `approved`, `locked` | That flag equals the value. `removed` means removed by a moderator, a filter, or Reddit. A post the author deleted is not `removed`; use `author_deleted` |
 | `modmail_subject_regex`, `modmail_body_regex` | Modmail subject or latest body |
 | `modmail_from_participant` | The latest message is from the user, which is required for replies |
 | `modmail_is_internal` | The conversation is a private mod thread |
 | `match_all: true` | No `when` block; the rule matches every item of its type |
 
-`on` can include `submission`, `comment`, `modqueue`, `reports`, `edited`, and `modmail`. Edited posts and comments are checked again with the rules for their type.
+`on` can include `submission`, `comment`, `modqueue`, `reports`, `edited`, and `modmail`. A rule on `submission` or `comment` also checks those items when they show up in the mod queue, reports, or the edited list. Use `on: [edited]` (or `modqueue`, `reports`) for a rule that should only run on items from that list.
 
-Reply text can include `{author}`, `{subreddit}`, `{permalink}`, `{title}`, `{url}`, `{domain}`, and `{body}`.
+Flags such as `enabled`, `dry_run`, `spam`, `distinguish`, and `sticky` must be `true` or `false` without quotes. A quoted `"false"` is rejected, because it is text, not a flag.
+
+Reply text can include `{author}`, `{subreddit}`, `{permalink}`, `{title}`, `{url}`, `{domain}`, and `{body}`. The same placeholders work in `flair.text`, `report.reason`, the ban `message` and `note`, and `modmail_reply.body`. Any other `{...}` is rejected when the config loads. Write `{{` and `}}` for a literal brace. `{title}`, `{url}`, and `{body}` repeat the user's own text inside a moderator reply, so leave them out of removal messages for spam.
 
 ### Actions
 
@@ -121,13 +123,14 @@ A Linux VM with systemd keeps the process up across crashes and reboots. Config 
 ```bash
 sudo useradd --system --create-home --home-dir /opt/miku miku
 sudo mkdir -p /opt/miku
-sudo rsync -a --exclude .venv --exclude data ./ /opt/miku/
+sudo rsync -a --exclude .git --exclude .venv --exclude data --exclude .env --exclude config.yaml ./ /opt/miku/
 sudo python3 -m venv /opt/miku/.venv
 sudo /opt/miku/.venv/bin/pip install -e /opt/miku
 sudo cp /opt/miku/.env.example /opt/miku/.env
 sudo cp /opt/miku/config.example.yaml /opt/miku/config.yaml
 sudo $EDITOR /opt/miku/.env
 sudo $EDITOR /opt/miku/config.yaml
+sudo mkdir -p /opt/miku/data
 sudo chown -R miku:miku /opt/miku
 sudo chmod 600 /opt/miku/.env
 sudo cp /opt/miku/deploy/miku.service /etc/systemd/system/miku.service
@@ -135,6 +138,10 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now miku
 sudo journalctl -u miku -f
 ```
+
+The unit makes the system read-only for Miku except `/opt/miku/data`, where the state database, log, lock file, and heartbeat live. If you move `state.path` or `log.path` outside `data/`, add that directory to `ReadWritePaths` in the unit.
+
+Only one Miku process can use a state database at a time. A second `miku run` exits with code 2 and says another process is running.
 
 Check the last loop time in `/opt/miku/data/heartbeat`. `miku status` prints the action log. After you edit `config.yaml`, restart with `sudo systemctl restart miku`.
 
@@ -147,7 +154,9 @@ Leave `dry_run: true` for the first service start. Read the journal, then set `d
 - A ban is ignored unless the rule sets `confirm: true` and says whether it is permanent.
 - Modmail replies only run when the latest message is from the participant, so Miku does not answer itself.
 - Modmail older than `modmail_max_age_hours` (default 48) is ignored.
-- A successful action is not repeated. A rejected action is retried after 15 minutes, and immediately if that action's settings change. A server error is retried on the next pass.
+- A successful action is not repeated. A rejected action is retried after 15 minutes, and immediately if that action's settings change. A server error is retried on the next pass. Before a reply is retried after a timeout or server error, Miku checks its own recent comments and does not post it again if the first attempt went through.
+- A ban or unban on a deleted account is skipped, not retried.
+- Failed rows older than 30 days are pruned at startup. Successful rows are kept, because they stop an action from repeating.
 
 ## Tests
 
