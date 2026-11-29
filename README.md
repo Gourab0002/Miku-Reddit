@@ -8,7 +8,7 @@ The bot uses Reddit's official API. It watches the communities where that accoun
 
 - A Reddit account that moderates the community. Use a separate bot account when you can, and invite it with the **access**, **posts**, **flair**, and **mail** permissions.
 - An approved Reddit **script** app on that account. Create one at <https://www.reddit.com/prefs/apps> (type **script**, redirect uri `http://localhost:8080`). Put the client id and secret in `.env`.
-- Reddit stopped accepting **new** public Data API requests on 31 October 2026. This bot runs with an app that already has access. Register that existing app at <https://developers.reddit.com> before 12 January 2027. Remaining public API access ends in March 2027.
+- Reddit stopped accepting **new** public Data API requests on 31 October 2026. This bot runs with an app that already has access. Register that existing app at <https://developers.reddit.com/app-registration> before 12 January 2027, or it starts losing access. Remaining public API access ends in March 2027. The migration bounty closes on 30 November 2026.
 
 ## Set up
 

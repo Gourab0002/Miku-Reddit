@@ -510,6 +510,8 @@ def test_one_bad_modmail_does_not_block_the_next(tmp_path):
 
     class Modmail:
         def conversations(self, **kwargs):
+            if kwargs.get("state") != "all":
+                return []
             return [Conversation("bad", True), Conversation("good")]
 
         def __call__(self, convo_id):
@@ -652,10 +654,11 @@ def test_due_retry_runs_and_then_moves_the_cursor(tmp_path):
             loaded["removed"] = True
 
     class Reddit:
-        def submission(self, fullname):
+        def info(self, fullnames):
+            fullname = fullnames[0]
             post = submission(name=fullname, subreddit=SimpleNamespace(display_name="alpha"))
             post.mod = Mod()
-            return post
+            return [post]
 
     config = _watch_config(tmp_path, ["alpha"])
     config.dry_run = False
@@ -685,6 +688,8 @@ def test_modmail_reads_past_the_first_page_and_stops_when_mail_is_old(tmp_path):
     class Modmail:
         def conversations(self, **kwargs):
             assert kwargs["limit"] is None
+            if kwargs.get("state") != "all":
+                return []
             return [
                 convo("new", 60),
                 convo("hour", 3600),
@@ -761,5 +766,233 @@ def test_new_community_is_picked_up_while_running(tmp_path):
         moderated.append(SimpleNamespace(display_name="beta"))
         runner._sync_streams(streams)
         assert [stream.key for stream in streams] == ["alpha:submission", "beta:submission"]
+    finally:
+        runner.close()
+
+
+def test_praw_stream_repeats_history_after_an_empty_fetch(tmp_path):
+    """PRAW 8 clears continue_after_id when a fetch is empty. Miku must drop those items."""
+    from praw.models.util import stream_generator
+
+    from reddit_mod.runner import Runner, _Stream
+
+    calls = []
+
+    class Thing:
+        def __init__(self, fullname):
+            self.fullname = fullname
+            self.name = fullname
+            self.title = "hello"
+            self.selftext = ""
+            self.is_self = True
+            self.author = "alice"
+            self.subreddit = SimpleNamespace(display_name="alpha")
+            self.created_utc = 10
+
+    def listing(limit=100, params=None):
+        before = None if params is None else params.get("before")
+        calls.append(before)
+        if before == "t3_m":
+            return []
+        return [Thing("t3_z"), Thing("t3_m"), Thing("t3_c")]
+
+    config = _watch_config(tmp_path, ["alpha"])
+    runner = Runner(config, reddit=SimpleNamespace(), sleep=lambda _seconds: None)
+    seen = []
+    runner.dispatch = lambda raw, source: seen.append(raw.fullname)
+    stream = _Stream(
+        "submission",
+        "r/alpha submissions",
+        "alpha:submission",
+        lambda: stream_generator(
+            listing,
+            pause_after=-1,
+            skip_existing=False,
+            continue_after_id="t3_m",
+            attribute_name="fullname",
+        ),
+    )
+    try:
+        runner.state.advance_cursor("alpha:submission", "t3_m")
+        runner._pump([stream])
+        runner._pump([stream])
+    finally:
+        runner.close()
+    assert calls[0] == "t3_m"
+    assert None in calls[1:]
+    assert seen == ["t3_z"]
+
+
+def test_failed_remove_does_not_send_the_reply(tmp_path):
+    calls = []
+
+    class Raw:
+        def __init__(self):
+            self.mod = self
+
+        def remove(self, **kwargs):
+            calls.append("remove")
+            raise RuntimeError("forbidden")
+
+        def reply(self, text):
+            calls.append("reply")
+            return self
+
+    remove_and_reply = rule(
+        {
+            "name": "remove",
+            "on": ["submission"],
+            "match_all": True,
+            "actions": [
+                "remove",
+                {"reply": {"text": "Removed", "distinguish": True}},
+            ],
+        }
+    )
+    engine, state = build(tmp_path, [remove_and_reply], dry_run=False)
+    item = normalize(submission(), "submission")
+    item.raw = Raw()
+    try:
+        engine.handle(item)
+        engine.handle(item)
+    finally:
+        state.close()
+    assert calls == ["remove"]
+
+
+def test_author_lookup_failure_is_not_treated_as_a_pass(tmp_path):
+    loaded = []
+
+    def authors(name):
+        loaded.append(name)
+        raise RuntimeError("503")
+
+    age = rule(
+        {
+            "name": "new",
+            "on": ["submission"],
+            "when": {"account_age_less_than_days": 2},
+            "actions": ["remove"],
+        }
+    )
+    engine, state = build(tmp_path, [age], authors=authors)
+    item = normalize(submission(), "submission")
+    try:
+        assert engine.handle(item) == 0
+        assert engine.needs_retry is True
+        assert engine.handle(item) == 0
+        assert loaded == ["alice", "alice"]
+        assert state.recent(10) == []
+    finally:
+        state.close()
+
+
+def test_other_moderators_are_left_alone(tmp_path):
+    remove = rule({"name": "remove", "on": ["submission"], "match_all": True, "actions": ["remove"]})
+    engine, state = build(tmp_path, [remove])
+    engine.moderators = lambda subreddit: {"moddy"}
+    item = normalize(submission(author=SimpleNamespace(name="Moddy")), "submission")
+    try:
+        assert engine.handle(item) == 0
+        assert state.recent(10) == []
+    finally:
+        state.close()
+
+
+def test_retries_stop_after_the_attempt_limit(tmp_path):
+    from reddit_mod.runner import MAX_RETRY_ATTEMPTS, Runner
+
+    class Reddit:
+        def info(self, fullnames):
+            raise RuntimeError("still gone")
+
+    config = _watch_config(tmp_path, ["alpha"])
+    runner = Runner(config, reddit=Reddit(), sleep=lambda _seconds: None)
+    try:
+        runner.state.schedule_retry("t3_gone", "submission", "alpha:submission", "2000-01-01T00:00:00Z")
+        for _ in range(MAX_RETRY_ATTEMPTS):
+            runner._run_due_retries()
+            row = runner.state._db.execute(
+                "UPDATE retries SET not_before = ? WHERE fullname = ?",
+                ("2000-01-01T00:00:00Z", "t3_gone"),
+            )
+            runner.state._db.commit()
+            del row
+        assert runner.state.due_retries("9999-01-01T00:00:00Z") == []
+        assert runner.state.get_cursor("alpha:submission") == "t3_gone"
+    finally:
+        runner.close()
+
+
+def test_wrong_password_exits_2(tmp_path, monkeypatch):
+    from reddit_mod.cli import is_login_error, main
+
+    class Response:
+        status_code = 401
+
+    class OAuthException(Exception):
+        def __init__(self):
+            self.response = Response()
+            super().__init__("invalid_grant error processing request")
+
+    assert is_login_error(OAuthException())
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        """
+bot:
+  user_agent: "linux:miku:1.0.0 (by /u/ModBot)"
+  dry_run: true
+subreddits: [alpha]
+rules: []
+log:
+  path: false
+state:
+  path: state.sqlite
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("REDDIT_CLIENT_ID", "id")
+    monkeypatch.setenv("REDDIT_CLIENT_SECRET", "secret")
+    monkeypatch.setenv("REDDIT_USERNAME", "miku")
+    monkeypatch.setenv("REDDIT_PASSWORD", "nope")
+    monkeypatch.chdir(tmp_path)
+
+    def serve(self):
+        raise OAuthException()
+
+    monkeypatch.setattr("reddit_mod.runner.Runner.serve", serve)
+    try:
+        main(["run", "--config", str(config_path)])
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("expected exit 2")
+
+
+def test_modmail_request_error_does_not_escape(tmp_path):
+    from reddit_mod.runner import Runner
+
+    class Modmail:
+        def conversations(self, **kwargs):
+            def broken():
+                raise RuntimeError("403 mail")
+                yield None
+
+            return broken()
+
+    class Subreddit:
+        modmail = Modmail()
+
+    class Reddit:
+        def subreddit(self, name):
+            return Subreddit()
+
+    config = _watch_config(tmp_path, ["alpha"])
+    config.streams.modmail = True
+    config.streams.edited = False
+    runner = Runner(config, reddit=Reddit(), sleep=lambda _seconds: None)
+    try:
+        runner._drain()
+        runner._poll_queues()
     finally:
         runner.close()
