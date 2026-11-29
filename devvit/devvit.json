@@ -1,0 +1,63 @@
+{
+  "$schema": "https://developers.reddit.com/schema/config-file.v1.json",
+  "name": "miku01-bot",
+  "server": {},
+  "permissions": {
+    "reddit": {
+      "enable": true,
+      "scope": "moderator"
+    },
+    "redis": true
+  },
+  "triggers": {
+    "onPostSubmit": "/internal/triggers/post-submit",
+    "onPostUpdate": "/internal/triggers/post-update",
+    "onPostReport": "/internal/triggers/post-report",
+    "onCommentSubmit": "/internal/triggers/comment-submit",
+    "onCommentUpdate": "/internal/triggers/comment-update",
+    "onCommentReport": "/internal/triggers/comment-report",
+    "onAutomoderatorFilterPost": "/internal/triggers/automod-filter-post",
+    "onAutomoderatorFilterComment": "/internal/triggers/automod-filter-comment",
+    "onModMail": "/internal/triggers/modmail"
+  },
+  "scheduler": {
+    "tasks": {
+      "miku-retry": "/internal/scheduler/retry"
+    }
+  },
+  "settings": {
+    "subreddit": {
+      "dryRun": {
+        "type": "boolean",
+        "label": "Dry run (log only)",
+        "helpText": "On: log what Miku would do and change nothing. Read the log with: devvit logs <subreddit>.\nTurn this off only after the dry-run log looks right.",
+        "defaultValue": true
+      },
+      "maxActionsPerHour": {
+        "type": "number",
+        "label": "Hourly action cap",
+        "helpText": "Live actions allowed in any rolling hour. 0 means no cap.",
+        "defaultValue": 120,
+        "validationEndpoint": "/internal/settings/validate-cap"
+      },
+      "modmailMaxAgeHours": {
+        "type": "number",
+        "label": "Ignore modmail older than (hours)",
+        "helpText": "0 means no age limit.",
+        "defaultValue": 48,
+        "validationEndpoint": "/internal/settings/validate-modmail-age"
+      },
+      "rules": {
+        "type": "paragraph",
+        "label": "Rules (JSON)",
+        "helpText": "The rules from config.example.yaml, written as JSON. First matching rule wins unless stop_after_match is false.\nPlaceholders in replies: {author} {subreddit} {permalink} {title} {url} {domain} {body}.\nLeave blank to use the built-in defaults. Use [] for no rules.",
+        "defaultValue": "[\n  {\n    \"name\": \"blocked-domain\",\n    \"enabled\": true,\n    \"on\": [\n      \"submission\"\n    ],\n    \"when\": {\n      \"domain_in\": [\n        \"bit.ly\",\n        \"tinyurl.com\"\n      ]\n    },\n    \"actions\": [\n      {\n        \"remove\": {\n          \"mod_note\": \"blocked domain\"\n        }\n      },\n      {\n        \"lock\": {}\n      },\n      {\n        \"reply\": {\n          \"text\": \"Removed: links from {domain} are not allowed in r/{subreddit}.\",\n          \"distinguish\": true\n        }\n      }\n    ]\n  },\n  {\n    \"name\": \"brand-new-account\",\n    \"enabled\": true,\n    \"on\": [\n      \"submission\",\n      \"comment\"\n    ],\n    \"when\": {\n      \"account_age_less_than_days\": 1,\n      \"combined_karma_less_than\": 5\n    },\n    \"actions\": [\n      {\n        \"remove\": {\n          \"mod_note\": \"new account\"\n        }\n      },\n      {\n        \"reply\": {\n          \"text\": \"Removed: accounts less than a day old need more history before posting here.\",\n          \"distinguish\": true,\n          \"lock\": true\n        }\n      }\n    ]\n  },\n  {\n    \"name\": \"blocked-phrase\",\n    \"enabled\": true,\n    \"on\": [\n      \"submission\",\n      \"comment\"\n    ],\n    \"when\": {\n      \"any_regex\": [\n        \"(?i)\\\\bbuy followers\\\\b\"\n      ]\n    },\n    \"actions\": [\n      {\n        \"remove\": {\n          \"mod_note\": \"blocked phrase\"\n        }\n      }\n    ]\n  },\n  {\n    \"name\": \"many-reports\",\n    \"enabled\": true,\n    \"on\": [\n      \"modqueue\",\n      \"reports\"\n    ],\n    \"when\": {\n      \"report_count_at_least\": 3\n    },\n    \"actions\": [\n      {\n        \"remove\": {\n          \"mod_note\": \"report threshold\"\n        }\n      }\n    ]\n  },\n  {\n    \"name\": \"flair-question\",\n    \"enabled\": true,\n    \"on\": [\n      \"submission\"\n    ],\n    \"when\": {\n      \"title_regex\": \"(?i)\\\\?\\\\s*$\"\n    },\n    \"actions\": [\n      {\n        \"flair\": {\n          \"text\": \"Question\"\n        }\n      }\n    ]\n  },\n  {\n    \"name\": \"acknowledge-ban-appeal\",\n    \"enabled\": true,\n    \"on\": [\n      \"modmail\"\n    ],\n    \"when\": {\n      \"modmail_from_participant\": true,\n      \"modmail_subject_regex\": \"(?i)ban appeal\"\n    },\n    \"actions\": [\n      {\n        \"modmail_reply\": {\n          \"body\": \"Thanks u/{author}. A moderator will review this appeal.\"\n        }\n      },\n      {\n        \"modmail_highlight\": {}\n      }\n    ]\n  },\n  {\n    \"name\": \"short-ban-for-known-account\",\n    \"enabled\": false,\n    \"on\": [\n      \"submission\",\n      \"comment\"\n    ],\n    \"when\": {\n      \"author_is\": [\n        \"example_spammer\"\n      ]\n    },\n    \"actions\": [\n      {\n        \"remove\": {\n          \"mod_note\": \"known spam account\"\n        }\n      },\n      {\n        \"ban\": {\n          \"confirm\": true,\n          \"permanent\": false,\n          \"duration_days\": 7,\n          \"reason\": \"spam\",\n          \"note\": \"known spam account\",\n          \"message\": \"You are banned from r/{subreddit} for 7 days.\"\n        }\n      }\n    ]\n  }\n]",
+        "validationEndpoint": "/internal/settings/validate-rules"
+      }
+    }
+  },
+  "scripts": {
+    "dev": "npm run watch",
+    "build": "npm run build"
+  }
+}
