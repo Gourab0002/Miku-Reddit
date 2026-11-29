@@ -35,18 +35,35 @@ class ActionResult:
 
 
 class ActionExecutor:
-    def __init__(self, reddit, *, dry_run: bool):
+    def __init__(self, reddit, *, dry_run: bool, me: str | None = None):
         self.reddit = reddit
         self.dry_run = dry_run
+        # The bot's username. Used to look for a reply that a timed-out request already posted.
+        self.me = me
 
-    def execute(self, name: str, spec: dict, item: Item) -> ActionResult:
+    def execute(self, name: str, spec: dict, item: Item, *, retry: bool = False) -> ActionResult:
+        """Run one action. ``retry`` means an earlier attempt failed with a transient error."""
         handler = getattr(self, f"_do_{name}", None)
         if handler is None:
             return ActionResult.failure(f"unknown action {name}")
         try:
+            if retry and name == "reply" and not self.dry_run and self._already_replied(item):
+                return ActionResult.success("reply already posted by an earlier attempt")
             return handler(spec, item)
         except Exception as exc:
             return ActionResult.failure(str(exc), transient=_transient(exc))
+
+    def _already_replied(self, item: Item) -> bool:
+        """A reply request can time out after Reddit posted it, and prawcore resends it.
+
+        Look through the bot's newest comments for one whose parent is this item.
+        """
+        if not self.me or item.kind not in {"submission", "comment"}:
+            return False
+        for comment in self.reddit.redditor(self.me).comments.new(limit=100):
+            if str(getattr(comment, "parent_id", "")) == item.id:
+                return True
+        return False
 
     def _do_approve(self, spec: dict, item: Item) -> ActionResult:
         if (reason := self._content_only(item, "approve")):
@@ -181,12 +198,13 @@ class ActionExecutor:
     def _do_report(self, spec: dict, item: Item) -> ActionResult:
         if (reason := self._content_only(item, "report")):
             return reason
-        reason = render(str(spec.get("reason") or ""), item)[:100]
-        return self._call(item, "report", lambda: item.raw.report(reason), detail=reason)
+        text = render(str(spec.get("reason") or ""), item)[:100]
+        return self._call(item, "report", lambda: item.raw.report(text), detail=text)
 
     def _do_ban(self, spec: dict, item: Item) -> ActionResult:
         if not item.author:
-            return ActionResult.failure("ban skipped because the author is missing")
+            # A deleted account cannot be banned. Retrying will not change that.
+            return ActionResult.skip("skipped: ban needs an author, and this one is deleted")
         if not item.subreddit:
             return ActionResult.failure("ban skipped because the subreddit is missing")
         permanent = bool(spec.get("permanent"))
@@ -197,7 +215,7 @@ class ActionExecutor:
         length = "permanent" if permanent else f"{duration} days"
 
         def run() -> None:
-            kwargs = {
+            kwargs: dict[str, str | int] = {
                 "ban_reason": reason,
                 "ban_message": message,
                 "note": note,
@@ -210,7 +228,7 @@ class ActionExecutor:
 
     def _do_unban(self, spec: dict, item: Item) -> ActionResult:
         if not item.author:
-            return ActionResult.failure("unban skipped because the author is missing")
+            return ActionResult.skip("skipped: unban needs an author, and this one is deleted")
         if not item.subreddit:
             return ActionResult.failure("unban skipped because the subreddit is missing")
 

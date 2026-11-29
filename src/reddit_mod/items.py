@@ -63,6 +63,7 @@ _LAZY_TYPES = {
     "Subreddit",
 }
 _MISSING = object()
+AUTHOR_DELETED_CATEGORIES = {"deleted", "author"}
 
 
 def normalize(obj: Any, source: str) -> Item:
@@ -167,7 +168,9 @@ def _removed(obj: Any) -> bool:
         return True
     if _field(obj, "banned_by"):
         return True
-    return bool(_field(obj, "removed_by_category"))
+    # "deleted" and "author" mean the author deleted it. That is not a moderator or Reddit removal.
+    category = _field(obj, "removed_by_category")
+    return bool(category) and str(category) not in AUTHOR_DELETED_CATEGORIES
 
 
 def _timestamp(value: Any) -> float:

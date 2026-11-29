@@ -6,7 +6,7 @@ import logging
 import signal
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, Iterator
 
 from reddit_mod.actions import ActionExecutor
@@ -22,6 +22,12 @@ MAX_QUEUE_ITEMS = 1000
 STREAM_BUDGET_PER_MINUTE = 30
 MOD_LIST_REFRESH_SECONDS = 900
 MAX_RETRY_ATTEMPTS = 5
+# Most polls read only the head of each queue. Every FULL_SWEEP_EVERY polls, one reads
+# the whole queue (up to MAX_QUEUE_ITEMS) so older items that changed are still seen.
+FULL_SWEEP_EVERY = 20
+MOD_LIST_RETRY_SECONDS = 60
+MODMAIL_SEEN_LIMIT = 5000
+FAILED_ROW_DAYS = 30
 
 
 class _StreamOpener:
@@ -96,10 +102,8 @@ def _refetch(reddit: Any, fullname: str) -> Any:
 
 
 def _has_messages(raw: Any) -> bool:
-    messages = getattr(raw, "messages", None)
-    if isinstance(messages, dict):
-        return bool(messages)
-    return bool(messages)
+    # _field reads only loaded data. getattr on a PRAW object would fetch the conversation.
+    return bool(_field(raw, "messages"))
 
 MAX_CONSECUTIVE_FAILURES = 20
 
@@ -123,6 +127,12 @@ class Runner:
         self.stopped = False
         self.state = State(config.state_path)
         self._mod_cache: dict[str, tuple[float, set[str] | None]] = {}
+        self._mod_list_ok = True
+        self._polls = 0
+        # Queue items that were already waiting at startup when that queue's drain is off.
+        self._startup_skip: dict[str, set[str]] = {}
+        # Modmail conversation id -> last_updated already handled.
+        self._modmail_seen: dict[str, str] = {}
         self.engine = Engine(
             rules=config.rules,
             executor=ActionExecutor(self.reddit, dry_run=config.dry_run),
@@ -138,6 +148,8 @@ class Runner:
         self._install_signals()
         me = self.reddit.user.me()
         self.engine.me = str(getattr(me, "name", None) or me).lower()
+        self.engine.executor.me = str(getattr(me, "name", None) or me)
+        self._prune()
         mode = "dry-run" if self.config.dry_run else "live"
         names = ", ".join(f"r/{name}" for name in self.config.subreddits)
         log.info("%s authenticated as u/%s in %s mode", self.config.name, me, mode)
@@ -148,8 +160,15 @@ class Runner:
             self._drain()
         except Exception:
             log.exception("startup queue read failed")
-        streams = self._open_streams()
-        next_poll = time.monotonic()
+        try:
+            streams = self._open_streams()
+        except Exception:
+            # _sync_streams opens them on a later pass.
+            log.exception("could not open the post and comment streams")
+            streams = []
+            self._mod_list_ok = False
+        # Startup already read the queues (or marked them as skipped), so the first poll waits.
+        next_poll = time.monotonic() + self.config.queue_poll_seconds
         failures = 0
         last_summary = time.monotonic()
         while not self.stopped:
@@ -161,7 +180,8 @@ class Runner:
                     next_poll = time.monotonic() + self.config.queue_poll_seconds
                     self._poll_queues()
                     self._run_due_retries()
-                if time.monotonic() - last_summary >= MOD_LIST_REFRESH_SECONDS:
+                refresh = MOD_LIST_REFRESH_SECONDS if self._mod_list_ok else MOD_LIST_RETRY_SECONDS
+                if time.monotonic() - last_summary >= refresh:
                     self._sync_streams(streams)
                     log.info(
                         "still running; actions=%s errors=%s",
@@ -208,29 +228,37 @@ class Runner:
             self._interruptible_sleep(self.config.delay_seconds)
 
     def _drain(self) -> None:
-        if self.config.drain_modqueue and self.config.streams.modqueue:
-            self._each_queue("modqueue", "modqueue")
-        if self.config.drain_reports and self.config.streams.reports:
-            self._each_queue("reports", "reports")
-        if self.config.drain_modmail and self.config.streams.modmail:
-            self._each_modmail()
+        """Read each queue once at startup, up to startup.limit items.
+
+        With drain off, the items already waiting are remembered and left for a person.
+        """
+        limit = self.config.startup_limit
+        if self.config.streams.modqueue:
+            self._each_queue("modqueue", "modqueue", limit, act=self.config.drain_modqueue)
+        if self.config.streams.reports:
+            self._each_queue("reports", "reports", limit, act=self.config.drain_reports)
+        if self.config.streams.modmail:
+            self._each_modmail(limit, act=self.config.drain_modmail)
         if self.config.streams.edited:
-            self._each_queue("edited", "edited")
+            self._each_queue("edited", "edited", limit)
 
     def _poll_queues(self) -> int:
         before = self.engine.acted
+        self._polls += 1
+        full = self._polls % FULL_SWEEP_EVERY == 0
+        limit = MAX_QUEUE_ITEMS if full else self.config.queue_poll_limit
         if self.config.streams.modqueue:
-            self._each_queue("modqueue", "modqueue")
+            self._each_queue("modqueue", "modqueue", limit)
         if self.config.streams.reports:
-            self._each_queue("reports", "reports")
+            self._each_queue("reports", "reports", limit)
         if self.config.streams.modmail:
-            self._each_modmail()
+            self._each_modmail(limit)
         if self.config.streams.edited:
-            self._each_queue("edited", "edited")
+            self._each_queue("edited", "edited", limit)
         return self.engine.acted - before
 
-    def _each_queue(self, method: str, source: str) -> None:
-        ceiling = max(self.config.startup_limit, MAX_QUEUE_ITEMS)
+    def _each_queue(self, method: str, source: str, ceiling: int = MAX_QUEUE_ITEMS, *, act: bool = True) -> None:
+        skip = self._startup_skip.setdefault(source, set())
         for name in self.config.subreddits:
             sub = self.reddit.subreddit(name)
             try:
@@ -245,24 +273,27 @@ class Runner:
                         return
                     count += 1
                     if count > ceiling:
-                        log.warning(
-                            "stopped after %s %s items in r/%s",
-                            ceiling,
-                            source,
-                            name,
-                        )
+                        log.debug("read the first %s %s items in r/%s", ceiling, source, name)
                         break
+                    fullname = _fullname_of(raw)
+                    if not act:
+                        if fullname:
+                            skip.add(fullname)
+                        continue
+                    if fullname in skip:
+                        continue
                     self._one(raw, source, name)
             except Exception:
                 log.exception("stopped reading %s for r/%s after %s items", source, name, count)
 
-    def _each_modmail(self) -> None:
-        ceiling = max(self.config.startup_limit, MAX_QUEUE_ITEMS)
+    def _each_modmail(self, ceiling: int = MAX_QUEUE_ITEMS, *, act: bool = True) -> None:
         cutoff = 0.0
         if self.config.modmail_max_age_hours > 0:
             cutoff = time.time() - self.config.modmail_max_age_hours * 3600
         for name in self.config.subreddits:
-            sub = self.reddit.subreddit(name)
+            # PRAW sends entity=<name> for a named community. "mod" is not a community;
+            # subreddit("all").modmail covers every community this account moderates.
+            sub = self.reddit.subreddit("all" if name == "mod" else name)
             # "all" leaves out ban appeals and private mod threads.
             for mail_state in ("all", "appeals", "mod"):
                 try:
@@ -277,23 +308,50 @@ class Runner:
                     for raw in conversations:
                         if self.stopped:
                             return
-                        updated = _timestamp(_field(raw, "last_updated") or 0)
+                        last_updated = _field(raw, "last_updated") or 0
+                        updated = _timestamp(last_updated)
                         if cutoff and updated and updated < cutoff:
                             break
                         count += 1
                         if count > ceiling:
-                            log.warning("stopped after %s modmail conversations in r/%s", ceiling, name)
+                            log.debug("read the first %s %s modmail conversations in r/%s", ceiling, mail_state, name)
                             break
+                        convo_id = str(_field(raw, "id") or "")
+                        marker = str(last_updated)
+                        if convo_id and self._modmail_seen.get(convo_id) == marker:
+                            # Nothing new since it was handled. Skip the full fetch.
+                            continue
+                        if not act:
+                            self._remember_modmail(convo_id, marker)
+                            continue
                         try:
-                            if not _has_messages(raw):
-                                convo_id = _field(raw, "id")
-                                if convo_id:
-                                    raw = sub.modmail(convo_id)
+                            if not _has_messages(raw) and convo_id:
+                                raw = sub.modmail(convo_id)
                             self.dispatch(raw, "modmail")
+                            if not self.engine.needs_retry:
+                                self._remember_modmail(convo_id, marker)
                         except Exception:
                             log.exception("could not read one modmail conversation in r/%s", name)
                 except Exception:
                     log.exception("could not read %s modmail for r/%s", mail_state, name)
+
+    def _remember_modmail(self, convo_id: str, marker: str) -> None:
+        if not convo_id:
+            return
+        self._modmail_seen.pop(convo_id, None)
+        self._modmail_seen[convo_id] = marker
+        while len(self._modmail_seen) > MODMAIL_SEEN_LIMIT:
+            del self._modmail_seen[next(iter(self._modmail_seen))]
+
+    def _prune(self) -> None:
+        cutoff = (datetime.now(UTC) - timedelta(days=FAILED_ROW_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            removed = self.state.prune_failures(cutoff)
+        except Exception:
+            log.warning("could not prune old failed rows", exc_info=True)
+            return
+        if removed:
+            log.info("pruned %s failed action rows older than %s days", removed, FAILED_ROW_DAYS)
 
     def _one(self, raw: Any, source: str, subreddit: str) -> None:
         try:
@@ -309,19 +367,24 @@ class Runner:
         """
         names: list[str] = []
         seen: set[str] = set()
+        self._mod_list_ok = True
         for name in self.config.subreddits:
             if name != "mod":
                 if name.lower() not in seen:
                     names.append(name)
                     seen.add(name.lower())
                 continue
+            # The listing is lazy. The request happens while iterating, so both go in the try.
             try:
-                moderated = self.reddit.user.moderator_subreddits(limit=None)
+                moderated = [
+                    str(getattr(sub, "display_name", "") or sub)
+                    for sub in self.reddit.user.moderator_subreddits(limit=None)
+                ]
             except Exception:
-                log.exception("could not list communities moderated by this account")
+                log.exception("could not list communities moderated by this account; trying again soon")
+                self._mod_list_ok = False
                 continue
-            for sub in moderated:
-                display = str(getattr(sub, "display_name", "") or sub)
+            for display in moderated:
                 if display and display.lower() not in seen:
                     names.append(display)
                     seen.add(display.lower())

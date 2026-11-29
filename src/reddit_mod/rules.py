@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import string
 from dataclasses import dataclass, field
 from typing import Any, Pattern
 
@@ -48,6 +49,33 @@ ALLOWED_ACTIONS = {
     "modmail_unhighlight": set(),
     "report": {"reason"},
 }
+
+# Placeholders that actions.render fills in.
+PLACEHOLDERS = {"author", "subreddit", "permalink", "title", "url", "domain", "body"}
+TEMPLATE_FIELDS = {
+    "reply": ("text",),
+    "flair": ("text",),
+    "report": ("reason",),
+    "ban": ("message", "note"),
+    "modmail_reply": ("body",),
+}
+BOOLEAN_OPTIONS = {
+    "remove": ("spam",),
+    "reply": ("distinguish", "sticky", "lock"),
+    "sticky": ("state", "bottom"),
+    "contest_mode": ("state",),
+    "modmail_reply": ("internal", "author_hidden"),
+}
+BOOLEAN_CONDITIONS = (
+    "author_deleted",
+    "is_self",
+    "over_18",
+    "removed",
+    "approved",
+    "locked",
+    "modmail_is_internal",
+    "modmail_from_participant",
+)
 
 SORTS = {"confidence", "top", "new", "controversial", "old", "random", "qa", "live"}
 CONTENT_ACTIONS = {
@@ -133,8 +161,7 @@ def _condition(
     if key == "title_or_body_regex":
         return _search(patterns[key], f"{item.title}\n{item.body}")
     if key == "any_regex":
-        text = f"{item.title}\n{item.body}"
-        return any(_search(pattern, text) for pattern in patterns[key])
+        return _search(patterns[key], f"{item.title}\n{item.body}")
     if key == "domain_in":
         # Comments and self posts have no link domain. An empty value must not match them.
         if not item.domain:
@@ -205,6 +232,31 @@ def _search(pattern: Pattern[str] | list[Pattern[str]], text: str) -> bool:
     return pattern.search(text or "") is not None
 
 
+def flag(value: Any, label: str, errors: list[str]) -> bool:
+    """Accept only a real YAML boolean. A quoted "false" is a string, and bool("false") is True."""
+    if isinstance(value, bool):
+        return value
+    errors.append(f"{label} must be true or false, not {value!r}")
+    return False
+
+
+def template_errors(template: str) -> list[str]:
+    """Return problems with a reply template. Only the documented placeholders are allowed."""
+    try:
+        fields = list(string.Formatter().parse(template))
+    except ValueError as exc:
+        return [f"has a broken placeholder ({exc}); write {{{{ or }}}} for a literal brace"]
+    problems: list[str] = []
+    allowed = ", ".join("{" + name + "}" for name in sorted(PLACEHOLDERS))
+    for _literal, name, spec, conversion in fields:
+        if name is None:
+            continue
+        if name not in PLACEHOLDERS or spec or conversion:
+            shown = "{" + name + (f"!{conversion}" if conversion else "") + (f":{spec}" if spec else "") + "}"
+            problems.append(f"has an unsupported placeholder {shown}; use {allowed}")
+    return problems
+
+
 def parse_rules(raw_rules: list[Any], errors: list[str]) -> list[Rule]:
     rules: list[Rule] = []
     seen: set[str] = set()
@@ -241,12 +293,12 @@ def parse_rules(raw_rules: list[Any], errors: list[str]) -> list[Rule]:
             if unknown:
                 errors.append(f"{label}: unknown target {', '.join(unknown)}")
         conditions = raw.get("when") or {}
-        if conditions is None:
-            conditions = {}
         if not isinstance(conditions, dict):
             errors.append(f"{label}: when must be a mapping")
             conditions = {}
-        match_all = bool(raw.get("match_all", False))
+        match_all = flag(raw.get("match_all", False), f"{label}: match_all", errors)
+        enabled = flag(raw.get("enabled", True), f"{label}: enabled", errors)
+        stop_after_match = flag(raw.get("stop_after_match", True), f"{label}: stop_after_match", errors)
         if not conditions and not match_all:
             errors.append(f"{label}: add a when condition, or set match_all: true")
         patterns, condition_errors = _compile_conditions(label, conditions)
@@ -255,10 +307,10 @@ def parse_rules(raw_rules: list[Any], errors: list[str]) -> list[Rule]:
         rules.append(
             Rule(
                 name=name or label,
-                enabled=bool(raw.get("enabled", True)),
+                enabled=enabled,
                 on=on,
                 match_all=match_all,
-                stop_after_match=bool(raw.get("stop_after_match", True)),
+                stop_after_match=stop_after_match,
                 conditions=conditions,
                 patterns=patterns,
                 actions=actions,
@@ -316,11 +368,15 @@ def _compile_conditions(
         if key in conditions and (not isinstance(conditions[key], list) or not conditions[key]):
             errors.append(f"{label}: {key} must be a non-empty list")
     for key in ("report_count_at_least", "combined_karma_less_than", "combined_karma_greater_than", "comment_karma_less_than", "link_karma_less_than"):
-        if key in conditions and not isinstance(conditions[key], int):
+        if key in conditions and (isinstance(conditions[key], bool) or not isinstance(conditions[key], int)):
             errors.append(f"{label}: {key} must be an integer")
     for key in ("account_age_less_than_days", "account_age_greater_than_days"):
-        if key in conditions and not isinstance(conditions[key], (int, float)):
+        value = conditions.get(key)
+        if key in conditions and (isinstance(value, bool) or not isinstance(value, (int, float))):
             errors.append(f"{label}: {key} must be a number")
+    for key in BOOLEAN_CONDITIONS:
+        if key in conditions:
+            flag(conditions[key], f"{label}: {key}", errors)
     return patterns, errors
 
 
@@ -346,9 +402,10 @@ def _parse_actions(
     if not isinstance(raw_actions, list) or not raw_actions:
         errors.append(f"{label}: actions must be a non-empty list")
         return actions
-    targets_content = bool(on & ({"submission", "comment", "modqueue", "reports"}))
+    targets_content = bool(on & ({"submission", "comment", "modqueue", "reports", "edited"}))
     targets_modmail = "modmail" in on
     for index, raw in enumerate(raw_actions):
+        spec: Any
         if isinstance(raw, str):
             name, spec = raw, {}
         elif isinstance(raw, dict) and len(raw) == 1:
@@ -370,8 +427,8 @@ def _parse_actions(
             errors.append(f"{label}: {name} has unknown option {', '.join(unknown)}")
         _validate_action(label, name, spec, errors)
         if name in CONTENT_ACTIONS and not targets_content:
-            errors.append(f"{label}: {name} needs on to include submission, comment, modqueue, or reports")
-        if name in SUBMISSION_ONLY and on.isdisjoint({"submission", "modqueue", "reports"}):
+            errors.append(f"{label}: {name} needs on to include submission, comment, modqueue, reports, or edited")
+        if name in SUBMISSION_ONLY and on.isdisjoint({"submission", "modqueue", "reports", "edited"}):
             errors.append(f"{label}: {name} only applies to submissions")
         if name in MODMAIL_ACTIONS and name not in {"ban", "unban"} and not targets_modmail:
             errors.append(f"{label}: {name} needs on to include modmail")
@@ -414,3 +471,10 @@ def _validate_action(label: str, name: str, spec: dict[str, Any], errors: list[s
             errors.append(f"{label}: mute days must be 3, 7, or 28")
     if name == "remove" and "mod_note" in spec and len(str(spec.get("mod_note") or "")) > 100:
         errors.append(f"{label}: remove.mod_note must be 100 characters or fewer")
+    for key in BOOLEAN_OPTIONS.get(name, ()):
+        if key in spec:
+            flag(spec[key], f"{label}: {name}.{key}", errors)
+    for key in TEMPLATE_FIELDS.get(name, ()):
+        if key in spec:
+            for problem in template_errors(str(spec[key] or "")):
+                errors.append(f"{label}: {name}.{key} {problem}")

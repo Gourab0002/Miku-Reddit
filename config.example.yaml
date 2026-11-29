@@ -12,6 +12,9 @@ bot:
   idle_sleep_seconds: 2
   # How often to re-read the mod queue, reports, and modmail.
   queue_poll_seconds: 30
+  # Items read from the top of each queue on a normal poll. Every 20th poll reads the
+  # whole queue (up to 1000 items) so older items that changed are still seen.
+  queue_poll_limit: 100
   # Pause after each live action.
   delay_seconds: 1
   # Live actions recorded in the last hour. 0 means no cap.
@@ -35,10 +38,12 @@ streams:
   edited: true
 
 startup:
-  # Queue polls keep reading until the queue ends, up to at least this many items.
+  # true: act on items already waiting in that queue when Miku starts.
+  # false: leave the items that were already waiting for a person. New items are still handled.
   drain_modqueue: true
   drain_reports: true
   drain_modmail: true
+  # How many items per queue the startup read covers (1 to 1000).
   limit: 100
 
 state:

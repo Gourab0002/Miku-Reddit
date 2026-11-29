@@ -9,7 +9,7 @@ from pathlib import Path
 
 import yaml
 
-from reddit_mod.rules import Rule, parse_rules
+from reddit_mod.rules import Rule, flag, parse_rules
 
 
 class ConfigError(Exception):
@@ -49,6 +49,7 @@ class Config:
     max_actions_per_hour: int
     modmail_max_age_hours: float
     startup_limit: int
+    queue_poll_limit: int
     drain_modqueue: bool
     drain_reports: bool
     drain_modmail: bool
@@ -121,7 +122,7 @@ def parse_config(raw: dict, base_dir: Path | None = None) -> Config:
             "bot.user_agent must identify this bot and its operator, "
             "for example: linux:miku:1.0.0 (by /u/SomeAccount)"
         )
-    dry_run = bool(bot.get("dry_run", True))
+    dry_run = flag(bot.get("dry_run", True), "bot.dry_run", errors)
     subreddits = _subreddits(raw.get("subreddits"), errors)
     streams = _streams(raw.get("streams") or {}, errors)
     rules = parse_rules(raw.get("rules") or [], errors)
@@ -160,6 +161,14 @@ def parse_config(raw: dict, base_dir: Path | None = None) -> Config:
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
         errors.append("startup.limit must be an integer from 1 to 1000")
         limit = 100
+    poll_limit = bot.get("queue_poll_limit", 100)
+    if not isinstance(poll_limit, int) or isinstance(poll_limit, bool) or not 1 <= poll_limit <= 1000:
+        errors.append("bot.queue_poll_limit must be an integer from 1 to 1000")
+        poll_limit = 100
+    drains = {
+        key: flag(startup.get(key, True), f"startup.{key}", errors)
+        for key in ("drain_modqueue", "drain_reports", "drain_modmail")
+    }
     if errors:
         raise ConfigError(errors)
     return Config(
@@ -178,9 +187,10 @@ def parse_config(raw: dict, base_dir: Path | None = None) -> Config:
         max_actions_per_hour=cap,
         modmail_max_age_hours=modmail_age,
         startup_limit=limit,
-        drain_modqueue=bool(startup.get("drain_modqueue", True)),
-        drain_reports=bool(startup.get("drain_reports", True)),
-        drain_modmail=bool(startup.get("drain_modmail", True)),
+        queue_poll_limit=poll_limit,
+        drain_modqueue=drains["drain_modqueue"],
+        drain_reports=drains["drain_reports"],
+        drain_modmail=drains["drain_modmail"],
     )
 
 
@@ -219,14 +229,7 @@ def _streams(raw, errors: list[str]) -> Streams:
     unknown = sorted(set(raw) - known)
     if unknown:
         errors.append(f"unknown stream {', '.join(unknown)}")
-    streams = Streams(
-        submissions=bool(raw.get("submissions", True)),
-        comments=bool(raw.get("comments", True)),
-        modqueue=bool(raw.get("modqueue", True)),
-        reports=bool(raw.get("reports", True)),
-        modmail=bool(raw.get("modmail", True)),
-        edited=bool(raw.get("edited", True)),
-    )
+    streams = Streams(**{key: flag(raw.get(key, True), f"streams.{key}", errors) for key in sorted(known)})
     if not any(
         [
             streams.submissions,

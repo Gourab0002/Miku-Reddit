@@ -33,7 +33,7 @@ def main(argv: list[str] | None = None) -> None:
         config = load_config(config_path)
     except ConfigError as exc:
         print(exc, file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(2) from None
     if args.dry_run:
         config.dry_run = True
     elif args.live:
@@ -58,7 +58,7 @@ def main(argv: list[str] | None = None) -> None:
         reddit = build_reddit(config.user_agent)
     except CredentialsError as exc:
         print(exc, file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(2) from None
     if args.command == "check":
         try:
             raise SystemExit(_check(config, reddit))
@@ -72,9 +72,20 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 raise SystemExit(2) from exc
             raise
+    from reddit_mod.lock import AlreadyRunning, InstanceLock
     from reddit_mod.runner import Runner
 
-    runner = Runner(config, reddit=reddit)
+    lock = InstanceLock(config.state_path.with_name(config.state_path.name + ".lock"))
+    try:
+        lock.acquire()
+    except AlreadyRunning as exc:
+        print(exc, file=sys.stderr)
+        raise SystemExit(2) from exc
+    try:
+        runner = Runner(config, reddit=reddit)
+    except BaseException:
+        lock.release()
+        raise
     try:
         try:
             code = runner.serve()
@@ -89,6 +100,7 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(code)
     finally:
         runner.close()
+        lock.release()
 
 
 def is_login_error(exc: BaseException) -> bool:

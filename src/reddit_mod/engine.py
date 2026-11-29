@@ -14,6 +14,7 @@ from reddit_mod.state import State
 log = logging.getLogger("reddit_mod")
 
 PERMANENT_RETRY = timedelta(minutes=15)
+AUTHOR_CACHE_LIMIT = 5000
 
 AuthorLoader = Callable[[str], AuthorInfo | None]
 
@@ -45,7 +46,7 @@ class Engine:
         self.errors = 0
         self.needs_retry = False
         self.retry_delay = PERMANENT_RETRY
-        self.moderators = None
+        self.moderators: Callable[[str], set[str] | None] | None = None
         self._author_cache: dict[str, tuple[float, AuthorInfo]] = {}
         self.author_ttl_seconds = 3600.0
 
@@ -154,7 +155,14 @@ class Engine:
                 return "permanent"
             if self._over_cap():
                 return "cap"
-            result = self.executor.execute(action.name, action.spec, item)
+            retry = self.state.had_transient_failure(
+                item.dedupe_id,
+                rule.name,
+                action.index,
+                dry_run=self.dry_run,
+                fingerprint=action.fingerprint(),
+            )
+            result = self.executor.execute(action.name, action.spec, item, retry=retry)
             self.state.record(
                 dedupe_id=item.dedupe_id,
                 rule_name=rule.name,
@@ -223,5 +231,17 @@ class Engine:
             info = AuthorInfo(item.author, None, None, None, fetch_failed=True)
             return info
         if info is not None:
-            self._author_cache[key] = (now, info)
+            self._remember_author(key, now, info)
         return info
+
+    def _remember_author(self, key: str, now: float, info: AuthorInfo) -> None:
+        """Cache an account. Expired entries go first, then the oldest, so memory stays bounded."""
+        self._author_cache.pop(key, None)
+        self._author_cache[key] = (now, info)
+        if len(self._author_cache) <= AUTHOR_CACHE_LIMIT:
+            return
+        for name, (loaded, _info) in list(self._author_cache.items()):
+            if now - loaded >= self.author_ttl_seconds:
+                del self._author_cache[name]
+        while len(self._author_cache) > AUTHOR_CACHE_LIMIT:
+            del self._author_cache[next(iter(self._author_cache))]

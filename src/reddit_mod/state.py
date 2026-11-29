@@ -146,6 +146,33 @@ class State:
         ).fetchone()
         return row is not None
 
+    def had_transient_failure(
+        self,
+        dedupe_id: str,
+        rule_name: str,
+        action_index: int,
+        *,
+        dry_run: bool,
+        fingerprint: str = "",
+    ) -> bool:
+        """True when an earlier attempt of this action failed with a timeout or server error."""
+        row = self._db.execute(
+            """
+            SELECT 1 FROM actions
+            WHERE dedupe_id = ? AND rule_name = ? AND action_index = ?
+              AND dry_run = ? AND ok = 0 AND transient = 1 AND fingerprint = ?
+            LIMIT 1
+            """,
+            (dedupe_id, rule_name, action_index, 1 if dry_run else 0, fingerprint),
+        ).fetchone()
+        return row is not None
+
+    def prune_failures(self, older_than: str) -> int:
+        """Delete old failed rows. They no longer block anything, and only successes stop repeats."""
+        cursor = self._db.execute("DELETE FROM actions WHERE ok = 0 AND created_at < ?", (older_than,))
+        self._db.commit()
+        return cursor.rowcount
+
     def record(
         self,
         *,
