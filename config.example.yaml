@@ -1,0 +1,135 @@
+# Copy this file to config.yaml and edit it.
+# The bot refuses to start while REPLACE_ME or REPLACE_USERNAME are still here.
+# Every example rule is disabled. Enable a rule only after a dry-run looks right.
+
+bot:
+  name: Miku
+  # Shown to Reddit on every request. Replace REPLACE_USERNAME with the account Miku logs in as.
+  user_agent: "linux:miku:1.0.0 (by /u/REPLACE_USERNAME)"
+  # true: write the action log and do not change Reddit.
+  dry_run: true
+  # Seconds between passes. Keeps the process under Reddit's rate limit.
+  idle_sleep_seconds: 2
+  # How often to re-read the mod queue, reports, and modmail.
+  queue_poll_seconds: 30
+  # Pause after each live action.
+  delay_seconds: 1
+  # Live actions recorded in the last hour. 0 means no cap.
+  max_actions_per_hour: 120
+  # Ignore modmail older than this so the first start cannot answer old mail.
+  # 0 means no age limit.
+  modmail_max_age_hours: 48
+
+subreddits:
+  - REPLACE_ME
+  # Or use the single name "mod". Queues then cover every community this account
+  # moderates, and new posts and comments are watched in each of those communities.
+  # Do not combine "mod" with named communities.
+
+streams:
+  submissions: true
+  comments: true
+  modqueue: true
+  reports: true
+  modmail: true
+  edited: true
+
+startup:
+  # Queue polls keep reading until the queue ends, up to at least this many items.
+  drain_modqueue: true
+  drain_reports: true
+  drain_modmail: true
+  limit: 100
+
+state:
+  path: data/state.sqlite
+
+log:
+  level: INFO
+  path: data/miku.log
+
+rules:
+  # First matching rule wins unless stop_after_match is false.
+  # Placeholders in replies: {author} {subreddit} {permalink} {title} {url} {domain} {body}
+
+  - name: blocked-domain
+    enabled: false
+    on: [submission]
+    when:
+      domain_in: [bit.ly, tinyurl.com]
+    actions:
+      - remove:
+          mod_note: "blocked domain"
+      - lock: {}
+      - reply:
+          text: "Removed: links from {domain} are not allowed in r/{subreddit}."
+          distinguish: true
+
+  - name: brand-new-account
+    enabled: false
+    on: [submission, comment]
+    when:
+      account_age_less_than_days: 1
+      combined_karma_less_than: 5
+    actions:
+      - remove:
+          mod_note: "new account"
+      - reply:
+          text: "Removed: accounts less than a day old need more history before posting here."
+          distinguish: true
+          lock: true
+
+  - name: blocked-phrase
+    enabled: false
+    on: [submission, comment]
+    when:
+      any_regex:
+        - "(?i)\\bbuy followers\\b"
+    actions:
+      - remove:
+          mod_note: "blocked phrase"
+
+  - name: many-reports
+    enabled: false
+    on: [modqueue, reports]
+    when:
+      report_count_at_least: 3
+    actions:
+      - remove:
+          mod_note: "report threshold"
+
+  - name: flair-question
+    enabled: false
+    on: [submission]
+    when:
+      title_regex: "(?i)\\?\\s*$"
+    actions:
+      - flair:
+          text: Question
+
+  - name: acknowledge-ban-appeal
+    enabled: false
+    on: [modmail]
+    when:
+      modmail_from_participant: true
+      modmail_subject_regex: "(?i)ban appeal"
+    actions:
+      - modmail_reply:
+          body: "Thanks u/{author}. A moderator will review this appeal."
+      - modmail_highlight: {}
+
+  - name: short-ban-for-known-account
+    enabled: false
+    on: [submission, comment]
+    when:
+      author_is: [example_spammer]
+    actions:
+      - remove:
+          mod_note: "known spam account"
+      - ban:
+          confirm: true
+          permanent: false
+          duration_days: 7
+          reason: spam
+          note: "known spam account"
+          message: "You are banned from r/{subreddit} for 7 days."

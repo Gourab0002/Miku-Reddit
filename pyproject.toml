@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "miku"
+version = "1.0.0"
+description = "Miku, a continuous Reddit moderator bot using the official API."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "praw>=8.0.3,<9",
+  "PyYAML>=6.0",
+]
+
+[project.scripts]
+miku = "reddit_mod.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "tests"]
+testpaths = ["tests"]

@@ -1,0 +1,21 @@
+[Unit]
+Description=Miku, the Reddit moderator bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=miku
+Group=miku
+WorkingDirectory=/opt/miku
+EnvironmentFile=/opt/miku/.env
+ExecStart=/opt/miku/.venv/bin/miku run
+Restart=on-failure
+RestartSec=15
+# Config and credential errors exit 2. Restarting those just fills the journal.
+RestartPreventExitStatus=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
