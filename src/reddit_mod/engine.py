@@ -45,6 +45,7 @@ class Engine:
         self.errors = 0
         self.needs_retry = False
         self.retry_delay = PERMANENT_RETRY
+        self.moderators = None
         self._author_cache: dict[str, tuple[float, AuthorInfo]] = {}
         self.author_ttl_seconds = 3600.0
 
@@ -52,11 +53,18 @@ class Engine:
         """Run matching rules. Returns how many rules ran."""
         self.needs_retry = False
         self.retry_delay = PERMANENT_RETRY
-        if self._is_own_content(item) or not self._fresh_enough(item):
+        if self._is_own_content(item) or self._is_other_moderator(item) or not self._fresh_enough(item):
             return 0
         attempted = 0
         author: AuthorInfo | None = None
         author_loaded = False
+        if self._author_required(item):
+            author = self._author(item)
+            author_loaded = True
+            if author is not None and author.fetch_failed:
+                # An age or karma rule must not pass just because the account lookup failed.
+                self._mark_retry(timedelta(seconds=30))
+                return 0
         for rule in self.rules:
             if not rule.applies_to(item):
                 continue
@@ -70,9 +78,8 @@ class Engine:
                 if rule.stop_after_match:
                     break
                 continue
-            pending = [action for action in unsettled if not self._done(item, rule.name, action)]
-            if not pending:
-                # A recorded failure is still inside its cooldown. It is not finished.
+            if self._done(item, rule.name, unsettled[0]):
+                # The next action is the one that failed. Do not run anything after it.
                 self._mark_retry(PERMANENT_RETRY)
                 if rule.stop_after_match:
                     break
@@ -110,6 +117,20 @@ class Engine:
             return False
         return item.author.lower() == self.me
 
+    def _author_required(self, item: Item) -> bool:
+        return any(rule.needs_author and rule.applies_to(item) for rule in self.rules)
+
+    def _is_other_moderator(self, item: Item) -> bool:
+        """Other moderators are left for a person to handle."""
+        if self.moderators is None or not item.author or not item.subreddit:
+            return False
+        if self.me and item.author.lower() == self.me:
+            return False
+        names = self.moderators(item.subreddit)
+        if names is None:
+            return False
+        return item.author.lower() in names
+
     def _fresh_enough(self, item: Item) -> bool:
         if item.kind != "modmail" or self.modmail_max_age_hours <= 0:
             return True
@@ -125,8 +146,12 @@ class Engine:
     def _run_rule(self, rule: Rule, item: Item) -> str:
         """Run one rule. Returns ok, transient, or permanent."""
         for action in rule.actions:
-            if self._done(item, rule.name, action):
+            if self._succeeded(item, rule.name, action):
                 continue
+            if self._done(item, rule.name, action):
+                # This action failed and is still in cooldown. Later actions,
+                # such as the public reply, wait until this one succeeds.
+                return "permanent"
             if self._over_cap():
                 return "cap"
             result = self.executor.execute(action.name, action.spec, item)
@@ -196,6 +221,7 @@ class Engine:
         except Exception:
             log.warning("could not load account u/%s", item.author, exc_info=True)
             info = AuthorInfo(item.author, None, None, None, fetch_failed=True)
+            return info
         if info is not None:
             self._author_cache[key] = (now, info)
         return info

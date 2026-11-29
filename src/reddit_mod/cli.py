@@ -60,14 +60,45 @@ def main(argv: list[str] | None = None) -> None:
         print(exc, file=sys.stderr)
         raise SystemExit(2)
     if args.command == "check":
-        raise SystemExit(_check(config, reddit))
+        try:
+            raise SystemExit(_check(config, reddit))
+        except SystemExit:
+            raise
+        except Exception as exc:
+            if is_login_error(exc):
+                print(
+                    "Reddit rejected this login. Check the username and password in .env.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2) from exc
+            raise
     from reddit_mod.runner import Runner
 
     runner = Runner(config, reddit=reddit)
     try:
-        raise SystemExit(runner.serve())
+        try:
+            code = runner.serve()
+        except Exception as exc:
+            if is_login_error(exc):
+                print(
+                    "Reddit rejected this login. Check the username and password in .env.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2) from exc
+            raise
+        raise SystemExit(code)
     finally:
         runner.close()
+
+
+def is_login_error(exc: BaseException) -> bool:
+    """A bad password or rejected token will not start working on the next restart."""
+    if type(exc).__name__ in {"OAuthException", "InvalidToken"}:
+        return True
+    response = getattr(exc, "response", None)
+    if getattr(response, "status_code", None) == 401:
+        return True
+    return "invalid_grant" in str(exc).lower()
 
 
 def _setup_logging(config: Config) -> None:

@@ -60,7 +60,8 @@ class State:
                 fullname TEXT PRIMARY KEY,
                 source TEXT NOT NULL,
                 stream_key TEXT NOT NULL,
-                not_before TEXT NOT NULL
+                not_before TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -78,6 +79,9 @@ class State:
             self._db.execute("ALTER TABLE actions ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0")
         if "fingerprint" not in columns:
             self._db.execute("ALTER TABLE actions ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''")
+        retry_columns = {row[1] for row in self._db.execute("PRAGMA table_info(retries)")}
+        if retry_columns and "attempts" not in retry_columns:
+            self._db.execute("ALTER TABLE retries ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
         self._db.commit()
 
     def close(self) -> None:
@@ -202,19 +206,24 @@ class State:
         )
         self._db.commit()
 
-    def schedule_retry(self, fullname: str, source: str, stream_key: str, not_before: str) -> None:
+    def schedule_retry(self, fullname: str, source: str, stream_key: str, not_before: str) -> int:
+        """Record another attempt. Returns the attempt count after this call."""
+        row = self._db.execute("SELECT attempts FROM retries WHERE fullname = ?", (fullname,)).fetchone()
+        attempts = int(row["attempts"] if row else 0) + 1
         self._db.execute(
             """
-            INSERT INTO retries (fullname, source, stream_key, not_before)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO retries (fullname, source, stream_key, not_before, attempts)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(fullname) DO UPDATE SET
                 source = excluded.source,
                 stream_key = excluded.stream_key,
-                not_before = excluded.not_before
+                not_before = excluded.not_before,
+                attempts = excluded.attempts
             """,
-            (fullname, source, stream_key, not_before),
+            (fullname, source, stream_key, not_before, attempts),
         )
         self._db.commit()
+        return attempts
 
     def clear_retry(self, fullname: str) -> None:
         self._db.execute("DELETE FROM retries WHERE fullname = ?", (fullname,))
@@ -223,7 +232,7 @@ class State:
     def due_retries(self, now: str) -> list[sqlite3.Row]:
         return list(
             self._db.execute(
-                "SELECT fullname, source, stream_key, not_before FROM retries WHERE not_before <= ? ORDER BY not_before",
+                "SELECT fullname, source, stream_key, not_before, attempts FROM retries WHERE not_before <= ? ORDER BY not_before",
                 (now,),
             )
         )

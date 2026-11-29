@@ -6,7 +6,7 @@ import logging
 import signal
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
 from reddit_mod.actions import ActionExecutor
@@ -14,13 +14,14 @@ from reddit_mod.client import build_reddit
 from reddit_mod.config import Config
 from reddit_mod.engine import Engine
 from reddit_mod.items import AuthorInfo, _field, _timestamp, normalize
-from reddit_mod.state import State
+from reddit_mod.state import State, _fullname_rank
 
 log = logging.getLogger("reddit_mod")
 
 MAX_QUEUE_ITEMS = 1000
 STREAM_BUDGET_PER_MINUTE = 30
 MOD_LIST_REFRESH_SECONDS = 900
+MAX_RETRY_ATTEMPTS = 5
 
 
 class _StreamOpener:
@@ -88,16 +89,10 @@ def _fullname_of(item: Any) -> str:
 
 
 def _refetch(reddit: Any, fullname: str) -> Any:
-    if fullname.startswith("t1_"):
-        item = reddit.comment(fullname)
-    elif fullname.startswith("t3_"):
-        item = reddit.submission(fullname)
-    else:
-        raise ValueError(f"cannot reload {fullname}")
-    fetch = getattr(item, "_fetch", None)
-    if fetch:
-        fetch()
-    return item
+    found = list(reddit.info(fullnames=[fullname]))
+    if not found:
+        raise LookupError(f"{fullname} is gone")
+    return found[0]
 
 
 def _has_messages(raw: Any) -> bool:
@@ -127,6 +122,7 @@ class Runner:
         self.sleep = sleep
         self.stopped = False
         self.state = State(config.state_path)
+        self._mod_cache: dict[str, tuple[float, set[str] | None]] = {}
         self.engine = Engine(
             rules=config.rules,
             executor=ActionExecutor(self.reddit, dry_run=config.dry_run),
@@ -136,6 +132,7 @@ class Runner:
             max_actions_per_hour=config.max_actions_per_hour,
             modmail_max_age_hours=config.modmail_max_age_hours,
         )
+        self.engine.moderators = self._moderator_names
 
     def serve(self) -> int:
         self._install_signals()
@@ -147,7 +144,10 @@ class Runner:
         log.info("watching %s with %s enabled rule(s)", names, len(self.config.enabled_rules))
         if not self.config.enabled_rules:
             log.warning("no rules are enabled; the bot will watch and take no actions")
-        self._drain()
+        try:
+            self._drain()
+        except Exception:
+            log.exception("startup queue read failed")
         streams = self._open_streams()
         next_poll = time.monotonic()
         failures = 0
@@ -157,9 +157,10 @@ class Runner:
             try:
                 self._pump(streams)
                 if time.monotonic() >= next_poll:
+                    # Advance the deadline first so a queue error cannot poll again immediately.
+                    next_poll = time.monotonic() + self.config.queue_poll_seconds
                     self._poll_queues()
                     self._run_due_retries()
-                    next_poll = time.monotonic() + self.config.queue_poll_seconds
                 if time.monotonic() - last_summary >= MOD_LIST_REFRESH_SECONDS:
                     self._sync_streams(streams)
                     log.info(
@@ -262,30 +263,37 @@ class Runner:
             cutoff = time.time() - self.config.modmail_max_age_hours * 3600
         for name in self.config.subreddits:
             sub = self.reddit.subreddit(name)
-            try:
-                conversations = sub.modmail.conversations(state="all", sort="recent", limit=None)
-            except Exception:
-                log.exception("could not read modmail for r/%s", name)
-                continue
-            count = 0
-            for raw in conversations:
-                if self.stopped:
-                    return
-                updated = _timestamp(_field(raw, "last_updated") or 0)
-                if cutoff and updated and updated < cutoff:
-                    break
-                count += 1
-                if count > ceiling:
-                    log.warning("stopped after %s modmail conversations in r/%s", ceiling, name)
-                    break
+            # "all" leaves out ban appeals and private mod threads.
+            for mail_state in ("all", "appeals", "mod"):
                 try:
-                    if not _has_messages(raw):
-                        convo_id = _field(raw, "id")
-                        if convo_id:
-                            raw = sub.modmail(convo_id)
-                    self.dispatch(raw, "modmail")
+                    conversations = sub.modmail.conversations(
+                        state=mail_state, sort="recent", limit=None
+                    )
                 except Exception:
-                    log.exception("could not read one modmail conversation in r/%s", name)
+                    log.exception("could not read %s modmail for r/%s", mail_state, name)
+                    continue
+                count = 0
+                try:
+                    for raw in conversations:
+                        if self.stopped:
+                            return
+                        updated = _timestamp(_field(raw, "last_updated") or 0)
+                        if cutoff and updated and updated < cutoff:
+                            break
+                        count += 1
+                        if count > ceiling:
+                            log.warning("stopped after %s modmail conversations in r/%s", ceiling, name)
+                            break
+                        try:
+                            if not _has_messages(raw):
+                                convo_id = _field(raw, "id")
+                                if convo_id:
+                                    raw = sub.modmail(convo_id)
+                            self.dispatch(raw, "modmail")
+                        except Exception:
+                            log.exception("could not read one modmail conversation in r/%s", name)
+                except Exception:
+                    log.exception("could not read %s modmail for r/%s", mail_state, name)
 
     def _one(self, raw: Any, source: str, subreddit: str) -> None:
         try:
@@ -374,6 +382,8 @@ class Runner:
                     if raw is None or self.stopped:
                         ended = False
                         break
+                    if self._at_or_below_cursor(stream, raw):
+                        continue
                     self.dispatch(raw, stream.source)
                     count += 1
                 if ended:
@@ -403,11 +413,19 @@ class Runner:
         key = f"{item.subreddit.lower()}:{source}"
         if self.engine.needs_retry:
             not_before = (datetime.now(timezone.utc) + self.engine.retry_delay).strftime("%Y-%m-%dT%H:%M:%SZ")
-            self.state.schedule_retry(item.id, source, key, not_before)
+            attempts = self.state.schedule_retry(item.id, source, key, not_before)
+            if attempts >= MAX_RETRY_ATTEMPTS:
+                self._give_up(item.id, key)
             return
         self.state.clear_retry(item.id)
         if not self.state.has_earlier_retry(key, item.id):
             self.state.advance_cursor(key, item.id)
+
+    def _give_up(self, fullname: str, stream_key: str) -> None:
+        log.error("giving up on %s after %s attempts", fullname, MAX_RETRY_ATTEMPTS)
+        self.state.clear_retry(fullname)
+        if not self.state.has_earlier_retry(stream_key, fullname):
+            self.state.advance_cursor(stream_key, fullname)
 
     def _run_due_retries(self) -> None:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -418,8 +436,38 @@ class Runner:
                 raw = _refetch(self.reddit, row["fullname"])
             except Exception:
                 log.exception("could not reload %s for a retry", row["fullname"])
+                later = (datetime.now(timezone.utc) + timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                attempts = self.state.schedule_retry(row["fullname"], row["source"], row["stream_key"], later)
+                if attempts >= MAX_RETRY_ATTEMPTS:
+                    self._give_up(row["fullname"], row["stream_key"])
                 continue
             self.dispatch(raw, row["source"])
+
+    def _at_or_below_cursor(self, stream: _Stream, raw: Any) -> bool:
+        """Ignore history that PRAW repeats after it drops continue_after_id."""
+        cursor = self.state.get_cursor(stream.key)
+        if not cursor:
+            return False
+        fullname = _fullname_of(raw)
+        if not fullname:
+            return False
+        return _fullname_rank(fullname) <= _fullname_rank(cursor)
+
+    def _moderator_names(self, subreddit: str) -> set[str] | None:
+        key = subreddit.lower()
+        cached = self._mod_cache.get(key)
+        now = time.monotonic()
+        if cached is not None and now - cached[0] < (60 if cached[1] is None else 3600):
+            return cached[1]
+        try:
+            mods = self.reddit.subreddit(subreddit).moderator()
+        except Exception:
+            log.warning("could not read moderators of r/%s", subreddit, exc_info=True)
+            self._mod_cache[key] = (now, None)
+            return None
+        names = {str(getattr(mod, "name", mod)).lower() for mod in mods}
+        self._mod_cache[key] = (now, names)
+        return names
 
     def _load_author(self, name: str) -> AuthorInfo:
         redditor = self.reddit.redditor(name)
