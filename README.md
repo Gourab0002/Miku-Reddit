@@ -4,6 +4,8 @@ Miku stays running and takes the moderator actions you configure: remove, approv
 
 The bot uses Reddit's official API. It watches the communities where that account is a moderator.
 
+Reddit no longer creates new script apps for bots like this one. [`devvit/`](devvit/README.md) has the same rules rebuilt as a Devvit app (`miku01-bot`) that runs on Reddit's servers.
+
 ## What you need
 
 - A Reddit account that moderates the community. Use a separate bot account when you can, and invite it with the **access**, **posts**, **flair**, and **mail** permissions.
